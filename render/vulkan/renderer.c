@@ -1,7 +1,6 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <math.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -427,6 +426,106 @@ bool waylib_vk_renderer_flush_stage(struct wlr_renderer *wlr_renderer) {
 	return vulkan_submit_stage_wait(renderer);
 }
 
+// Returns the staging spans referenced by a stage command buffer that was
+// never submitted (or whose submission failed) to the allocator. Safe because
+// no GPU work referencing them was ever queued; the same release is performed
+// by release_completed_stage_buffers() after a blocking submission completes.
+static void reclaim_pending_stage_buffers(struct wlr_vk_renderer *renderer) {
+	int64_t now = get_current_time_msec();
+	struct wlr_vk_shared_buffer *buf;
+	wl_list_for_each(buf, &renderer->stage.buffers, link) {
+		if (buf->allocs.size == 0) {
+			continue;
+		}
+
+		buf->allocs.size = 0;
+		buf->last_used_ms = now;
+	}
+}
+
+bool vulkan_submit_stage_async(struct wlr_vk_renderer *renderer) {
+	if (renderer->stage.cb == NULL) {
+		return true;
+	}
+
+	struct wlr_vk_command_buffer *cb = renderer->stage.cb;
+	renderer->stage.cb = NULL;
+
+	uint64_t timeline_point = vulkan_end_command_buffer(cb, renderer);
+	if (timeline_point == 0) {
+		// The command buffer is invalid and was never submitted: make the
+		// slot reusable again and return its staging spans to the pool.
+		cb->timeline_point = 0;
+		vulkan_reset_command_buffer(cb);
+		reclaim_pending_stage_buffers(renderer);
+		return false;
+	}
+
+	VkTimelineSemaphoreSubmitInfoKHR timeline_submit_info = {
+		.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR,
+		.signalSemaphoreValueCount = 1,
+		.pSignalSemaphoreValues = &timeline_point,
+	};
+	VkSubmitInfo submit_info = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.pNext = &timeline_submit_info,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &cb->vk,
+		.signalSemaphoreCount = 1,
+		.pSignalSemaphores = &renderer->timeline_semaphore,
+	};
+	VkResult res = vkQueueSubmit(renderer->dev->queue, 1, &submit_info, VK_NULL_HANDLE);
+	if (res != VK_SUCCESS) {
+		wlr_vk_error("vkQueueSubmit", res);
+		cb->timeline_point = 0;
+		vulkan_reset_command_buffer(cb);
+		// Nothing executed: the staging spans are safe to reuse.
+		reclaim_pending_stage_buffers(renderer);
+		return false;
+	}
+
+	renderer->stage.last_timeline_point = timeline_point;
+	renderer->stage_async_needs_bridge = true;
+
+	// Hide the staging buffers used by this submission from the allocator.
+	// release_command_buffer_resources() returns them (with their allocations
+	// reset) once this command buffer's timeline point is reached, so the CPU
+	// never reuses a span the GPU is still reading. The texture-sync bridge
+	// inserts the dependency required before a later Qt sampling submission.
+	size_t hidden = 0;
+	struct wlr_vk_shared_buffer *buf, *tmp;
+	wl_list_for_each_safe(buf, tmp, &renderer->stage.buffers, link) {
+		if (buf->allocs.size == 0) {
+			continue;
+		}
+		wl_list_remove(&buf->link);
+		wl_list_insert(&cb->stage_buffers, &buf->link);
+		++hidden;
+	}
+
+	static bool logged_async_stage;
+	if (!logged_async_stage) {
+		logged_async_stage = true;
+		wlr_log(WLR_INFO, "vk-stage: using GPU-side asynchronous staging "
+			"uploads");
+	}
+	wlr_log(WLR_DEBUG, "vk-stage: submitted staging command buffer "
+		"timeline_point=%llu buffers_hidden=%zu",
+		(unsigned long long)timeline_point, hidden);
+
+	return true;
+}
+
+void waylib_vk_renderer_set_stage_async_enabled(struct wlr_renderer *wlr_renderer,
+		bool enabled) {
+	if (wlr_renderer == NULL || !wlr_renderer_is_vk(wlr_renderer)) {
+		return;
+	}
+
+	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+	renderer->stage_async_enabled = enabled;
+}
+
 struct wlr_vk_format_props *vulkan_format_props_from_drm(
 		struct wlr_vk_device *dev, uint32_t drm_fmt) {
 	for (size_t i = 0u; i < dev->format_prop_count; ++i) {
@@ -483,6 +582,16 @@ bool vulkan_wait_command_buffer(struct wlr_vk_command_buffer *cb,
 	return true;
 }
 
+// Waits until every submission issued by this renderer has completed on the
+// GPU. All of them (stage uploads, the texture-sync bridge, render passes)
+// signal the renderer timeline semaphore with their command buffer's timeline
+// point as the final operation, so waiting for the counter to catch up with
+// renderer->timeline_point matches queue idleness for this renderer's work
+// without a queue-wide flush. Callers that destroy resources may only run on
+// the compositor frame boundary, where the Qt/QRhi frame has already been
+// submitted and CPU-waited (QRhi offscreen endFrame does the latter), so
+// Qt-side submissions of the same queue are complete as well. If that
+// invariant changes, Qt submissions must additionally be tracked here.
 static bool vulkan_wait_renderer_idle(struct wlr_vk_renderer *renderer) {
 	VkResult res;
 
@@ -543,6 +652,7 @@ static void release_command_buffer_resources(struct wlr_vk_command_buffer *cb,
 		wlr_texture_destroy(&texture->wlr_texture);
 	}
 
+	size_t reclaimed = 0;
 	struct wlr_vk_shared_buffer *buf, *buf_tmp;
 	wl_list_for_each_safe(buf, buf_tmp, &cb->stage_buffers, link) {
 		buf->allocs.size = 0;
@@ -550,6 +660,10 @@ static void release_command_buffer_resources(struct wlr_vk_command_buffer *cb,
 
 		wl_list_remove(&buf->link);
 		wl_list_insert(&renderer->stage.buffers, &buf->link);
+		++reclaimed;
+	}
+	if (reclaimed > 0) {
+		wlr_log(WLR_DEBUG, "vk-stage: reclaimed %zu staging buffers", reclaimed);
 	}
 
 	if (cb->color_transform) {
@@ -1059,6 +1173,14 @@ static struct wlr_vk_render_buffer *get_render_buffer(
 	return buffer;
 }
 
+bool vulkan_is_render_buffer(struct wlr_vk_renderer *renderer,
+		struct wlr_buffer *wlr_buffer) {
+	if (renderer == NULL || wlr_buffer == NULL) {
+		return false;
+	}
+	return get_render_buffer(renderer, wlr_buffer) != NULL;
+}
+
 static struct wlr_vk_render_buffer *get_or_create_render_buffer(
 		struct wlr_vk_renderer *renderer, struct wlr_buffer *wlr_buffer) {
 	struct wlr_vk_render_buffer *render_buffer =
@@ -1101,6 +1223,7 @@ bool waylib_vk_renderer_get_render_buffer_attribs(struct wlr_renderer *wlr_rende
 	attribs->image = render_buffer->image;
 	attribs->layout = VK_IMAGE_LAYOUT_GENERAL;
 	attribs->format = format->vk;
+	attribs->usage = render_buffer->image_usage;
 	return true;
 }
 
@@ -1161,6 +1284,22 @@ bool waylib_vk_renderer_record_render_buffer_acquire(struct wlr_renderer *wlr_re
 	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		0, 0, NULL, 0, NULL, 1, &barrier);
+
+	// WAR alias dependency: the texture-sampling path may have recently read
+	// this buffer's memory through a second logical VkImage. Writes through
+	// this image must not begin before those reads finished; a barrier naming
+	// either image cannot cover the other's accesses, so use the global form
+	// (§Memory Aliasing).
+	if (vulkan_alias_list_contains(&renderer->frame_sampled_buffers, wlr_buffer)) {
+		VkMemoryBarrier memory_barrier = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+			.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+		};
+		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+			1, &memory_barrier, 0, NULL, 0, NULL);
+	}
 	return true;
 }
 
@@ -1179,6 +1318,16 @@ bool waylib_vk_renderer_record_render_buffer_release(struct wlr_renderer *wlr_re
 		get_render_buffer(renderer, wlr_buffer);
 	if (render_buffer == NULL) {
 		return false;
+	}
+
+	// Remember the buffer as a color-attachment producer aliasing its sampled
+	// textures. When such a texture is imported and sampled, wlroots records a
+	// global memory dependency extending these writes to the sampling
+	// (see record_frame_render_barrier; an ownership-transfer or image-scoped
+	// barrier cannot cover accesses made through this separate logical image).
+	if (!vulkan_alias_list_add(&renderer->frame_render_buffers, wlr_buffer)) {
+		wlr_log_errno(WLR_ERROR,
+			"Failed to track the frame render buffer producer");
 	}
 
 	VkImageMemoryBarrier barrier = {
@@ -1206,6 +1355,16 @@ bool waylib_vk_renderer_record_render_buffer_release(struct wlr_renderer *wlr_re
 	return true;
 }
 
+void waylib_vk_renderer_reset_frame_alias_lists(struct wlr_renderer *wlr_renderer) {
+	if (wlr_renderer == NULL || !wlr_renderer_is_vk(wlr_renderer)) {
+		return;
+	}
+
+	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+	renderer->frame_render_buffers.size = 0;
+	renderer->frame_sampled_buffers.size = 0;
+}
+
 static bool buffer_export_sync_file(struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer,
 		uint32_t flags, int sync_file_fds[static WLR_DMABUF_MAX_PLANES]) {
 	struct wlr_dmabuf_attributes dmabuf = {0};
@@ -1215,25 +1374,9 @@ static bool buffer_export_sync_file(struct wlr_vk_renderer *renderer, struct wlr
 	}
 
 	if (!renderer->dev->implicit_sync_interop) {
-		// We have no choice but to block here sadly
-
-		for (int i = 0; i < dmabuf.n_planes; i++) {
-			struct pollfd pollfd = {
-				.fd = dmabuf.fd[i],
-				.events = (flags & DMA_BUF_SYNC_WRITE) ? POLLOUT : POLLIN,
-			};
-			int timeout_ms = 1000;
-			int ret = poll(&pollfd, 1, timeout_ms);
-			if (ret < 0) {
-				wlr_log_errno(WLR_ERROR, "Failed to wait for DMA-BUF fence");
-				return false;
-			} else if (ret == 0) {
-				wlr_log(WLR_ERROR, "Timed out while waiting for DMA-BUF fence");
-				return false;
-			}
-		}
-
-		return true;
+		wlr_log(WLR_ERROR, "Vulkan renderer requires DMA-BUF implicit-sync "
+			"interop for foreign texture synchronization");
+		return false;
 	}
 
 	for (int i = 0; i < dmabuf.n_planes; i++) {
@@ -1281,11 +1424,6 @@ bool vulkan_sync_render_pass_release(struct wlr_vk_renderer *renderer,
 		struct wlr_vk_render_pass *pass) {
 	VkResult res;
 	struct wlr_vk_command_buffer *cb = pass->command_buffer;
-
-	if (!renderer->dev->implicit_sync_interop && pass->signal_timeline == NULL) {
-		// We have no choice but to block here sadly
-		return vulkan_wait_command_buffer(cb, renderer);
-	}
 
 	assert(cb->binary_semaphore != VK_NULL_HANDLE);
 
@@ -1354,6 +1492,9 @@ static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
 		free(renderer);
 		return;
 	}
+
+	waylib_vk_renderer_abort_texture_sync_batch(wlr_renderer);
+	waylib_vk_renderer_abort_texture_barrier_batch(wlr_renderer);
 
 	VkResult res = vkDeviceWaitIdle(renderer->dev->dev);
 	if (res != VK_SUCCESS) {
@@ -1435,6 +1576,27 @@ static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
 	vkFreeMemory(dev->dev, renderer->dummy3d_mem, NULL);
 
 	vkDestroySemaphore(dev->dev, renderer->timeline_semaphore, NULL);
+
+	struct wlr_vk_texture_sync_sem *texture_sync_sem;
+	wl_array_for_each(texture_sync_sem, &renderer->texture_sync_semaphores) {
+		if (texture_sync_sem->semaphore != VK_NULL_HANDLE) {
+			vkDestroySemaphore(dev->dev, texture_sync_sem->semaphore, NULL);
+		}
+	}
+	wl_array_release(&renderer->texture_sync_semaphores);
+	wl_array_release(&renderer->texture_sync_pending);
+	wl_array_release(&renderer->texture_sync_wait_infos);
+	wl_array_release(&renderer->texture_acquire_barriers);
+	wl_array_release(&renderer->texture_release_barriers);
+	wl_array_release(&renderer->texture_acquire_textures);
+	wl_array_release(&renderer->texture_release_textures);
+	wl_array_release(&renderer->frame_sampled_buffers);
+	wl_array_release(&renderer->frame_render_buffers);
+
+	if (renderer->texture_sync_timeline_semaphore != VK_NULL_HANDLE) {
+		vkDestroySemaphore(dev->dev, renderer->texture_sync_timeline_semaphore, NULL);
+	}
+
 	vkDestroyPipelineLayout(dev->dev, renderer->output_pipe_layout, NULL);
 	vkDestroyDescriptorSetLayout(dev->dev, renderer->output_ds_srgb_layout, NULL);
 	vkDestroyDescriptorSetLayout(dev->dev, renderer->output_ds_lut3d_layout, NULL);
@@ -2582,7 +2744,13 @@ static struct wlr_vk_render_format_setup *find_or_create_render_setup(
 					VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				.dstSubpass = 0,
 				.dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-				.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT |
+				/* The dst scope of a dependency that starts a subpass also
+				 * orders the render pass' own attachment transitions and
+				 * stores for that subpass (both are color writes), so the
+				 * write bits must be included, not just the read bits. */
+				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+					VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+					VK_ACCESS_UNIFORM_READ_BIT |
 					VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
 					VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
 					VK_ACCESS_SHADER_READ_BIT,
@@ -2592,8 +2760,17 @@ static struct wlr_vk_render_format_setup *find_or_create_render_setup(
 				.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				.dstSubpass = 1,
-				.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+				/* The blending image is the input attachment read by this
+				 * subpass, and the render pass stores it again at the end.
+				 * The transition that makes it readable at the start of the
+				 * subpass is a write in the same attachment, so the dst scope
+				 * must also cover color-attachment writes (otherwise the
+				 * store reports SYNC-HAZARD-WRITE-AFTER-WRITE against that
+				 * transition). */
+				.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+					VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
 			},
 			{
@@ -2605,6 +2782,22 @@ static struct wlr_vk_render_format_setup *find_or_create_render_setup(
 					VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 				.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
 					VK_ACCESS_MEMORY_READ_BIT,
+			},
+			{
+				/* Attachment 0 (the blending image) is an input attachment in
+				 * subpass 1, and the render pass then stores it back with
+				 * finalLayout SHADER_READ_ONLY_OPTIMAL. Without this
+				 * subpass self-dependency the input-attachment read is not
+				 * ordered before that store, which the validation layers
+				 * report as SYNC-HAZARD-WRITE-AFTER-WRITE at
+				 * vkCmdEndRenderPass. */
+				.srcSubpass = 1,
+				.srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+				.dstSubpass = 1,
+				.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
 			},
 		};
 
@@ -2710,7 +2903,12 @@ static struct wlr_vk_render_format_setup *find_or_create_render_setup(
 					VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				.dstSubpass = 0,
 				.dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-				.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT |
+				/* See the two-pass dependency set above: a dependency that
+				 * starts a subpass also orders that subpass' attachment
+				 * transitions and stores. */
+				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+					VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+					VK_ACCESS_UNIFORM_READ_BIT |
 					VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
 					VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
 					VK_ACCESS_SHADER_READ_BIT,
@@ -2796,6 +2994,15 @@ struct wlr_renderer *vulkan_renderer_create_for_device(struct wlr_vk_device *dev
 	wl_list_init(&renderer->render_buffers);
 	wl_list_init(&renderer->color_transforms);
 	wl_list_init(&renderer->pipeline_layouts);
+	wl_array_init(&renderer->texture_sync_semaphores);
+	wl_array_init(&renderer->texture_sync_pending);
+	wl_array_init(&renderer->texture_sync_wait_infos);
+	wl_array_init(&renderer->texture_acquire_barriers);
+	wl_array_init(&renderer->texture_release_barriers);
+	wl_array_init(&renderer->texture_acquire_textures);
+	wl_array_init(&renderer->texture_release_textures);
+	wl_array_init(&renderer->frame_sampled_buffers);
+	wl_array_init(&renderer->frame_render_buffers);
 
 	renderer->wlr_renderer.color_encodings =
 		WLR_COLOR_ENCODING_BT601 |
@@ -2838,6 +3045,25 @@ struct wlr_renderer *vulkan_renderer_create_for_device(struct wlr_vk_device *dev
 		wlr_vk_error("vkCreateSemaphore", res);
 		goto error;
 	}
+
+	if (!dev->implicit_sync_interop
+		|| dev->api.vkImportSemaphoreFdKHR == NULL
+		|| dev->api.vkQueueSubmit2KHR == NULL
+		|| dev->api.vkGetSemaphoreCounterValueKHR == NULL) {
+		wlr_log(WLR_ERROR, "Vulkan renderer requires DMA-BUF sync_file "
+			"import/export and timeline semaphores for texture synchronization");
+		goto error;
+	}
+
+	res = vkCreateSemaphore(dev->dev, &semaphore_info, NULL,
+		&renderer->texture_sync_timeline_semaphore);
+	if (res != VK_SUCCESS) {
+		wlr_vk_error("vkCreateSemaphore", res);
+		goto error;
+	}
+
+	wlr_log(WLR_DEBUG, "Vulkan foreign-texture frame sync initialized "
+		"(implicit_sync_interop=%d)", dev->implicit_sync_interop);
 
 	return &renderer->wlr_renderer;
 
@@ -2902,6 +3128,11 @@ uint32_t wlr_vk_renderer_get_queue_family(struct wlr_renderer *renderer) {
 	return vk_renderer->dev->queue_family;
 }
 
+VkQueue waylib_vk_renderer_get_queue(struct wlr_renderer *renderer) {
+	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
+	return vk_renderer->dev->queue;
+}
+
 bool waylib_vk_renderer_has_separate_depth_stencil_layouts(
 		struct wlr_renderer *renderer) {
 	if (renderer == NULL || !wlr_renderer_is_vk(renderer)) {
@@ -2910,4 +3141,74 @@ bool waylib_vk_renderer_has_separate_depth_stencil_layouts(
 
 	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
 	return vk_renderer->dev->separate_depth_stencil_layouts;
+}
+
+bool waylib_vk_renderer_exclude_texture_formats(struct wlr_renderer *wlr_renderer,
+		const uint32_t *drm_formats, size_t count) {
+	if (wlr_renderer == NULL || !wlr_renderer_is_vk(wlr_renderer)) {
+		return false;
+	}
+	if (drm_formats == NULL || count == 0) {
+		return true;
+	}
+
+	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+
+	// The texture format sets are only consulted while advertising the
+	// formats to clients (linux-dmabuf and wl_shm); rebuilding them in place
+	// before any client connects cannot race with anything. Build both
+	// filtered sets first and commit them together: a failure halfway
+	// through must not leave one set filtered and the other untouched.
+	struct wlr_drm_format_set *const sets[] = {
+		&renderer->dev->dmabuf_texture_formats,
+		&renderer->dev->shm_texture_formats,
+	};
+	const char *const names[] = { "dmabuf", "shm" };
+	struct wlr_drm_format_set filtered[2] = {0};
+	size_t original_count[2] = {0};
+	size_t kept[2] = {0};
+
+	for (size_t s = 0; s < 2; s++) {
+		const struct wlr_drm_format_set *set = sets[s];
+		original_count[s] = set->len;
+		for (size_t i = 0; i < original_count[s]; i++) {
+			const struct wlr_drm_format *format = &set->formats[i];
+			bool excluded = false;
+			for (size_t f = 0; f < count; f++) {
+				if (drm_formats[f] == format->format) {
+					excluded = true;
+					break;
+				}
+			}
+			if (excluded) {
+				wlr_log(WLR_DEBUG, "Excluding %s texture format %.4s",
+					names[s], (const char *)&format->format);
+				continue;
+			}
+			for (size_t m = 0; m < format->len; m++) {
+				if (!wlr_drm_format_set_add(&filtered[s], format->format,
+						format->modifiers[m])) {
+					wlr_log(WLR_ERROR, "Failed to rebuild the filtered "
+						"%s texture format set", names[s]);
+					goto error;
+				}
+			}
+			kept[s]++;
+		}
+	}
+
+	for (size_t s = 0; s < 2; s++) {
+		wlr_drm_format_set_finish(sets[s]);
+		*sets[s] = filtered[s];
+		filtered[s] = (struct wlr_drm_format_set){0};
+		wlr_log(WLR_INFO, "Filtered the %s texture format set "
+			"(%zu/%zu formats kept)", names[s], kept[s], original_count[s]);
+	}
+	return true;
+
+error:
+	for (size_t s = 0; s < 2; s++) {
+		wlr_drm_format_set_finish(&filtered[s]);
+	}
+	return false;
 }
