@@ -20,6 +20,12 @@ struct wlr_vk_instance {
 	VkInstance instance;
 	VkDebugUtilsMessengerEXT messenger;
 
+	// Instance extensions actually enabled on this VkInstance. Consumers
+	// adopting the instance (Qt/QRhi) need the exact set, including optional
+	// extensions that may be absent on older loaders.
+	const char *extensions[16];
+	size_t extensions_len;
+
 	struct {
 		PFN_vkCreateDebugUtilsMessengerEXT createDebugUtilsMessengerEXT;
 		PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugUtilsMessengerEXT;
@@ -44,6 +50,7 @@ struct wlr_vk_device {
 	bool sync_file_import_export;
 	bool implicit_sync_interop;
 	bool sampler_ycbcr_conversion;
+	bool separate_depth_stencil_layouts;
 
 	// we only ever need one queue for rendering and transfer commands
 	uint32_t queue_family;

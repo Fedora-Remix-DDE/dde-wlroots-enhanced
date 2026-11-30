@@ -27,6 +27,8 @@ struct wlr_vk_image_attribs {
 struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd);
 
 VkInstance wlr_vk_renderer_get_instance(struct wlr_renderer *renderer);
+const char *const *wlr_vk_renderer_get_instance_extensions(
+	struct wlr_renderer *renderer, size_t *len);
 VkPhysicalDevice wlr_vk_renderer_get_physical_device(struct wlr_renderer *renderer);
 VkDevice wlr_vk_renderer_get_device(struct wlr_renderer *renderer);
 uint32_t wlr_vk_renderer_get_queue_family(struct wlr_renderer *renderer);
