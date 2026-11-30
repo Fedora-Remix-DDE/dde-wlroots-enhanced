@@ -33,6 +33,8 @@ struct wlr_screencopy_manager_v1 {
 
 	struct {
 		struct wl_listener display_destroy;
+		struct wl_list clients; // wlr_screencopy_v1_client.link
+		bool paused;
 	} WLR_PRIVATE;
 };
 
@@ -40,6 +42,10 @@ struct wlr_screencopy_v1_client {
 	int ref;
 	struct wlr_screencopy_manager_v1 *manager;
 	struct wl_list damages;
+
+	struct {
+		struct wl_list link; // wlr_screencopy_manager_v1.clients
+	} WLR_PRIVATE;
 };
 
 struct wlr_screencopy_frame_v1 {
@@ -83,5 +89,15 @@ struct wlr_screencopy_manager_v1 *wlr_screencopy_manager_v1_create(
  */
 void wlr_screencopy_manager_v1_destroy(struct wlr_screencopy_manager_v1 *manager,
 	bool destroy_global_safe);
+
+/**
+ * Pause or resume frame copies for all clients of this manager.
+ *
+ * Copy requests remain pending while paused. Resuming requests an output
+ * frame for pending copies, and the first copy_with_damage frame for each
+ * client and output reports full damage.
+ */
+void wlr_screencopy_manager_v1_set_paused(
+	struct wlr_screencopy_manager_v1 *manager, bool paused);
 
 #endif
