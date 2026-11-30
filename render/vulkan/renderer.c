@@ -2901,3 +2901,13 @@ uint32_t wlr_vk_renderer_get_queue_family(struct wlr_renderer *renderer) {
 	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
 	return vk_renderer->dev->queue_family;
 }
+
+bool waylib_vk_renderer_has_separate_depth_stencil_layouts(
+		struct wlr_renderer *renderer) {
+	if (renderer == NULL || !wlr_renderer_is_vk(renderer)) {
+		return false;
+	}
+
+	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
+	return vk_renderer->dev->separate_depth_stencil_layouts;
+}
