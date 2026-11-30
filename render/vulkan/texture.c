@@ -186,6 +186,19 @@ void vulkan_texture_destroy(struct wlr_vk_texture *texture) {
 		texture->buffer = NULL;
 	}
 
+	// Defensive unlink from the foreign-texture list: wlroots' render pass
+	// submits that fail before its drain loop strand entries there, and
+	// destroying the texture's buffer through that path would leave a dangling
+	// node that the next successful submit's drain would touch (use-after-free).
+	// pass.c inserts only when both link fields are NULL; self-linking marks
+	// "not inserted" consistently for the wl_list_empty() checks elsewhere.
+	if (texture->foreign_link.next != NULL &&
+			!wl_list_empty(&texture->foreign_link)) {
+		wl_list_remove(&texture->foreign_link);
+	}
+	texture->foreign_link.prev = &texture->foreign_link;
+	texture->foreign_link.next = &texture->foreign_link;
+
 	// when we recorded a command to fill this image _this_ frame,
 	// it has to be executed before the texture can be destroyed.
 	// Add it to the renderer->destroy_textures list, destroying
@@ -238,7 +251,8 @@ static bool vulkan_texture_read_pixels(struct wlr_texture *wlr_texture,
 	void *p = wlr_texture_read_pixel_options_get_data(options);
 
 	return vulkan_read_pixels(texture->renderer, texture->format->vk, texture->image,
-		options->format, options->stride, src.width, src.height, src.x, src.y, 0, 0, p);
+		options->format, options->stride, src.width, src.height, src.x, src.y, 0, 0,
+		VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, p);
 }
 
 static uint32_t vulkan_texture_preferred_read_format(struct wlr_texture *wlr_texture) {
@@ -504,10 +518,14 @@ static bool is_dmabuf_disjoint(const struct wlr_dmabuf_attributes *attribs) {
 VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		const struct wlr_dmabuf_attributes *attribs,
 		VkDeviceMemory mems[static WLR_DMABUF_MAX_PLANES], uint32_t *n_mems,
-		bool for_render, bool *using_mutable_srgb) {
+		bool for_render, bool *using_mutable_srgb,
+		VkImageUsageFlags *image_usage) {
 	VkResult res;
 	VkDevice dev = renderer->dev->dev;
 	*n_mems = 0u;
+	if (image_usage != NULL) {
+		*image_usage = 0;
+	}
 
 	struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(renderer->dev,
 		attribs->format);
@@ -547,6 +565,14 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		return VK_NULL_HANDLE;
 	}
 
+	VkImageUsageFlags usage = for_render ?
+		vulkan_render_usage : vulkan_dma_tex_usage;
+	if (for_render &&
+			(uint32_t)attribs->width <= mod->transfer_src_max_extent.width &&
+			(uint32_t)attribs->height <= mod->transfer_src_max_extent.height) {
+		usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
+
 	// check if we have to create the image disjoint
 	bool disjoint = is_dmabuf_disjoint(attribs);
 	if (disjoint && !(mod->props.drmFormatModifierTilingFeatures
@@ -568,7 +594,7 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		.extent = (VkExtent3D) { attribs->width, attribs->height, 1 },
-		.usage = for_render ? vulkan_render_usage : vulkan_dma_tex_usage,
+		.usage = usage,
 	};
 	if (disjoint) {
 		img_info.flags = VK_IMAGE_CREATE_DISJOINT_BIT;
@@ -618,6 +644,9 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 	if (res != VK_SUCCESS) {
 		wlr_vk_error("vkCreateImage", res);
 		return VK_NULL_HANDLE;
+	}
+	if (image_usage != NULL) {
+		*image_usage = usage;
 	}
 
 	unsigned mem_count = disjoint ? plane_count : 1u;
@@ -752,7 +781,7 @@ static struct wlr_vk_texture *vulkan_texture_from_dmabuf(
 
 	bool using_mutable_srgb = false;
 	texture->image = vulkan_import_dmabuf(renderer, attribs,
-		texture->memories, &texture->mem_count, false, &using_mutable_srgb);
+		texture->memories, &texture->mem_count, false, &using_mutable_srgb, NULL);
 	if (!texture->image) {
 		goto error;
 	}
