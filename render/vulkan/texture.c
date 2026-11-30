@@ -44,27 +44,75 @@ static bool write_pixels(struct wlr_vk_texture *texture,
 	struct wlr_vk_renderer *renderer = texture->renderer;
 
 	const struct wlr_pixel_format_info *format_info = drm_get_pixel_format_info(texture->format->drm);
-	assert(format_info);
-
-	uint32_t bsize = 0;
+	if (format_info == NULL) {
+		wlr_log(WLR_ERROR, "Missing pixel format info for DRM format 0x%08"PRIX32,
+			texture->format->drm);
+		return false;
+	}
 
 	// deferred upload by transfer; using staging buffer
 	// calculate maximum side needed
 	int rects_len = 0;
 	const pixman_box32_t *rects = pixman_region32_rectangles(region, &rects_len);
+	VkDeviceSize bsize = 0;
+	size_t valid_rects = 0;
 	for (int i = 0; i < rects_len; i++) {
 		pixman_box32_t rect = rects[i];
-		uint32_t width = rect.x2 - rect.x1;
-		uint32_t height = rect.y2 - rect.y1;
+		if (rect.x1 < 0 || rect.y1 < 0 ||
+				(uint64_t)rect.x2 > texture->wlr_texture.width ||
+				(uint64_t)rect.y2 > texture->wlr_texture.height) {
+			wlr_log(WLR_ERROR, "Texture damage rectangle (%d,%d)-(%d,%d) "
+				"is outside texture bounds %"PRIu32"x%"PRIu32,
+				rect.x1, rect.y1, rect.x2, rect.y2,
+				texture->wlr_texture.width, texture->wlr_texture.height);
+			return false;
+		}
+		if (rect.x1 >= rect.x2 || rect.y1 >= rect.y2) {
+			continue;
+		}
+		valid_rects++;
 
-		// make sure assumptions are met
-		assert((uint32_t)rect.x2 <= texture->wlr_texture.width);
-		assert((uint32_t)rect.y2 <= texture->wlr_texture.height);
+		uint32_t width = (uint32_t)(rect.x2 - rect.x1);
+		uint32_t height = (uint32_t)(rect.y2 - rect.y1);
+		if (width > (uint32_t)INT32_MAX) {
+			wlr_log(WLR_ERROR, "Texture upload width %"PRIu32" is too large", width);
+			return false;
+		}
+		int32_t min_stride = pixel_format_info_min_stride(format_info, (int32_t)width);
+		if (min_stride <= 0) {
+			wlr_log(WLR_ERROR, "Invalid texture upload width %"PRIu32, width);
+			return false;
+		}
+		VkDeviceSize row_bytes = (VkDeviceSize)(uint32_t)min_stride;
 
-		bsize += height * pixel_format_info_min_stride(format_info, width);
+		uint32_t src_x = (uint32_t)rect.x1;
+		uint32_t src_y = (uint32_t)rect.y1;
+		if (src_y != 0 && stride > SIZE_MAX / src_y) {
+			wlr_log(WLR_ERROR, "Texture upload row offset overflow");
+			return false;
+		}
+		size_t row_offset = stride * src_y;
+		if (format_info->bytes_per_block != 0 &&
+				src_x > (SIZE_MAX - row_offset) / format_info->bytes_per_block) {
+			wlr_log(WLR_ERROR, "Texture upload column offset overflow");
+			return false;
+		}
+		if (height != 0 && row_bytes > (SIZE_MAX / height)) {
+			wlr_log(WLR_ERROR, "Texture upload size overflow");
+			return false;
+		}
+		if (height != 0 && row_bytes > (UINT64_MAX - bsize) / height) {
+			wlr_log(WLR_ERROR, "Texture staging size overflow");
+			return false;
+		}
+		bsize += row_bytes * (VkDeviceSize)height;
 	}
 
-	VkBufferImageCopy *copies = calloc((size_t)rects_len, sizeof(*copies));
+	if (valid_rects == 0 || bsize == 0) {
+		return true;
+	}
+
+	VkBufferImageCopy *copies = calloc(valid_rects, sizeof(*copies));
 	if (!copies) {
 		wlr_log(WLR_ERROR, "Failed to allocate image copy parameters");
 		return false;
@@ -80,33 +128,45 @@ static bool write_pixels(struct wlr_vk_texture *texture,
 	char *map = (char*)span.buffer->cpu_mapping + span.alloc.start;
 
 	// upload data
-
-	uint32_t buf_off = span.alloc.start;
+	VkDeviceSize buf_off = span.alloc.start;
+	size_t copy_index = 0;
 	for (int i = 0; i < rects_len; i++) {
 		pixman_box32_t rect = rects[i];
-		uint32_t width = rect.x2 - rect.x1;
-		uint32_t height = rect.y2 - rect.y1;
-		uint32_t src_x = rect.x1;
-		uint32_t src_y = rect.y1;
-		uint32_t packed_stride = (uint32_t)pixel_format_info_min_stride(format_info, width);
+		if (rect.x1 >= rect.x2 || rect.y1 >= rect.y2) {
+			continue;
+		}
+		uint32_t width = (uint32_t)(rect.x2 - rect.x1);
+		uint32_t height = (uint32_t)(rect.y2 - rect.y1);
+		uint32_t src_x = (uint32_t)rect.x1;
+		uint32_t src_y = (uint32_t)rect.y1;
+		int32_t min_stride = pixel_format_info_min_stride(format_info, (int32_t)width);
+		if (min_stride <= 0) {
+			free(copies);
+			return false;
+		}
+		uint32_t packed_stride = (uint32_t)min_stride;
+		VkDeviceSize total = (VkDeviceSize)packed_stride * height;
+		if (total > SIZE_MAX) {
+			free(copies);
+			return false;
+		}
 
 		// write data into staging buffer span
-		const char *pdata = vdata; // data iterator
-		pdata += stride * src_y;
-		pdata += format_info->bytes_per_block * src_x;
+		const char *pdata = (const char *)vdata + stride * src_y;
+		pdata += format_info->bytes_per_block * (size_t)src_x;
 		if (src_x == 0 && width == texture->wlr_texture.width &&
 				stride == packed_stride) {
-			memcpy(map, pdata, packed_stride * height);
-			map += packed_stride * height;
+			memcpy(map, pdata, (size_t)total);
+			map += (size_t)total;
 		} else {
-			for (unsigned i = 0u; i < height; ++i) {
+			for (unsigned y = 0u; y < height; ++y) {
 				memcpy(map, pdata, packed_stride);
 				pdata += stride;
 				map += packed_stride;
 			}
 		}
 
-		copies[i] = (VkBufferImageCopy) {
+		copies[copy_index++] = (VkBufferImageCopy) {
 			.imageExtent.width = width,
 			.imageExtent.height = height,
 			.imageExtent.depth = 1,
@@ -122,8 +182,7 @@ static bool write_pixels(struct wlr_vk_texture *texture,
 			.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 		};
 
-
-		buf_off += height * packed_stride;
+		buf_off += total;
 	}
 
 	// record staging cb
@@ -140,7 +199,7 @@ static bool write_pixels(struct wlr_vk_texture *texture,
 		VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	vkCmdCopyBufferToImage(cb, span.buffer->buffer, texture->image,
-		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)rects_len, copies);
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)copy_index, copies);
 	vulkan_change_layout(cb, texture->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -152,7 +211,6 @@ static bool write_pixels(struct wlr_vk_texture *texture,
 
 	return true;
 }
-
 static bool vulkan_texture_update_from_buffer(struct wlr_texture *wlr_texture,
 		struct wlr_buffer *buffer, const pixman_region32_t *damage) {
 	struct wlr_vk_texture *texture = vulkan_get_texture(wlr_texture);
@@ -186,6 +244,19 @@ void vulkan_texture_destroy(struct wlr_vk_texture *texture) {
 		texture->buffer = NULL;
 	}
 
+	// Defensive unlink from the foreign-texture list: wlroots' render pass
+	// submits that fail before its drain loop strand entries there, and
+	// destroying the texture's buffer through that path would leave a dangling
+	// node that the next successful submit's drain would touch (use-after-free).
+	// pass.c inserts only when both link fields are NULL; self-linking marks
+	// "not inserted" consistently for the wl_list_empty() checks elsewhere.
+	if (texture->foreign_link.next != NULL &&
+			!wl_list_empty(&texture->foreign_link)) {
+		wl_list_remove(&texture->foreign_link);
+	}
+	texture->foreign_link.prev = &texture->foreign_link;
+	texture->foreign_link.next = &texture->foreign_link;
+
 	// when we recorded a command to fill this image _this_ frame,
 	// it has to be executed before the texture can be destroyed.
 	// Add it to the renderer->destroy_textures list, destroying
@@ -211,7 +282,9 @@ void vulkan_texture_destroy(struct wlr_vk_texture *texture) {
 	vkDestroyImage(dev, texture->image, NULL);
 
 	for (unsigned i = 0u; i < texture->mem_count; ++i) {
-		vkFreeMemory(dev, texture->memories[i], NULL);
+		if (texture->memories[i] != VK_NULL_HANDLE) {
+			vkFreeMemory(dev, texture->memories[i], NULL);
+		}
 	}
 
 	free(texture);
@@ -238,7 +311,8 @@ static bool vulkan_texture_read_pixels(struct wlr_texture *wlr_texture,
 	void *p = wlr_texture_read_pixel_options_get_data(options);
 
 	return vulkan_read_pixels(texture->renderer, texture->format->vk, texture->image,
-		options->format, options->stride, src.width, src.height, src.x, src.y, 0, 0, p);
+		options->format, options->stride, src.width, src.height, src.x, src.y, 0, 0,
+		VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, p);
 }
 
 static uint32_t vulkan_texture_preferred_read_format(struct wlr_texture *wlr_texture) {
@@ -329,6 +403,7 @@ struct wlr_vk_texture_view *vulkan_texture_get_or_create_view(struct wlr_vk_text
 
 	view->ds_pool = vulkan_alloc_texture_ds(texture->renderer, pipeline_layout->ds, &view->ds);
 	if (!view->ds_pool) {
+		vkDestroyImageView(dev, view->image_view, NULL);
 		free(view);
 		wlr_log(WLR_ERROR, "failed to allocate descriptor");
 		return NULL;
@@ -493,7 +568,8 @@ static bool is_dmabuf_disjoint(const struct wlr_dmabuf_attributes *attribs) {
 			return true;
 		}
 
-		if (first_stat.st_ino != plane_stat.st_ino) {
+		if (first_stat.st_dev != plane_stat.st_dev ||
+				first_stat.st_ino != plane_stat.st_ino) {
 			return true;
 		}
 	}
@@ -504,10 +580,14 @@ static bool is_dmabuf_disjoint(const struct wlr_dmabuf_attributes *attribs) {
 VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		const struct wlr_dmabuf_attributes *attribs,
 		VkDeviceMemory mems[static WLR_DMABUF_MAX_PLANES], uint32_t *n_mems,
-		bool for_render, bool *using_mutable_srgb) {
+		bool for_render, bool *using_mutable_srgb,
+		VkImageUsageFlags *image_usage) {
 	VkResult res;
 	VkDevice dev = renderer->dev->dev;
 	*n_mems = 0u;
+	if (image_usage != NULL) {
+		*image_usage = 0;
+	}
 
 	struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(renderer->dev,
 		attribs->format);
@@ -519,8 +599,13 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		return VK_NULL_HANDLE;
 	}
 
-	uint32_t plane_count = attribs->n_planes;
-	assert(plane_count < WLR_DMABUF_MAX_PLANES);
+	if (attribs->n_planes < 1 ||
+			attribs->n_planes > WLR_DMABUF_MAX_PLANES) {
+		wlr_log(WLR_ERROR, "Invalid DMA-BUF plane count %d",
+			attribs->n_planes);
+		return VK_NULL_HANDLE;
+	}
+	uint32_t plane_count = (uint32_t)attribs->n_planes;
 	const struct wlr_vk_format_modifier_props *mod =
 		vulkan_format_props_find_modifier(fmt, attribs->modifier, for_render);
 	if (!mod) {
@@ -547,6 +632,14 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		return VK_NULL_HANDLE;
 	}
 
+	VkImageUsageFlags usage = for_render ?
+		vulkan_render_usage : vulkan_dma_tex_usage;
+	if (for_render &&
+			(uint32_t)attribs->width <= mod->transfer_src_max_extent.width &&
+			(uint32_t)attribs->height <= mod->transfer_src_max_extent.height) {
+		usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
+
 	// check if we have to create the image disjoint
 	bool disjoint = is_dmabuf_disjoint(attribs);
 	if (disjoint && !(mod->props.drmFormatModifierTilingFeatures
@@ -568,7 +661,7 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		.extent = (VkExtent3D) { attribs->width, attribs->height, 1 },
-		.usage = for_render ? vulkan_render_usage : vulkan_dma_tex_usage,
+		.usage = usage,
 	};
 	if (disjoint) {
 		img_info.flags = VK_IMAGE_CREATE_DISJOINT_BIT;
@@ -618,6 +711,9 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 	if (res != VK_SUCCESS) {
 		wlr_vk_error("vkCreateImage", res);
 		return VK_NULL_HANDLE;
+	}
+	if (image_usage != NULL) {
+		*image_usage = usage;
 	}
 
 	unsigned mem_count = disjoint ? plane_count : 1u;
@@ -688,7 +784,11 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 			.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
 			.image = image,
 		};
-		importi.pNext = &dedi;
+		if (!disjoint) {
+			// VUID-VkMemoryDedicatedAllocateInfo-image-01797: disjoint
+			// images must not bind dedicated allocations to the image.
+			importi.pNext = &dedi;
+		}
 
 		res = vkAllocateMemory(dev, &memi, NULL, &mems[i]);
 		if (res != VK_SUCCESS) {
@@ -724,9 +824,12 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 error_image:
 	vkDestroyImage(dev, image, NULL);
 	for (size_t i = 0u; i < *n_mems; ++i) {
-		vkFreeMemory(dev, mems[i], NULL);
-		mems[i] = VK_NULL_HANDLE;
+		if (mems[i] != VK_NULL_HANDLE) {
+			vkFreeMemory(dev, mems[i], NULL);
+			mems[i] = VK_NULL_HANDLE;
+		}
 	}
+	*n_mems = 0;
 
 	return VK_NULL_HANDLE;
 }
@@ -752,7 +855,7 @@ static struct wlr_vk_texture *vulkan_texture_from_dmabuf(
 
 	bool using_mutable_srgb = false;
 	texture->image = vulkan_import_dmabuf(renderer, attribs,
-		texture->memories, &texture->mem_count, false, &using_mutable_srgb);
+		texture->memories, &texture->mem_count, false, &using_mutable_srgb, NULL);
 	if (!texture->image) {
 		goto error;
 	}
