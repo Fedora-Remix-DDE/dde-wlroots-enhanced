@@ -98,6 +98,7 @@ const struct wlr_vk_format *vulkan_get_format_from_drm(uint32_t drm_format);
 struct wlr_vk_format_modifier_props {
 	VkDrmFormatModifierPropertiesEXT props;
 	VkExtent2D max_extent;
+	VkExtent2D transfer_src_max_extent;
 	bool has_mutable_srgb;
 };
 
@@ -238,6 +239,16 @@ struct wlr_vk_render_buffer {
 	VkDeviceMemory memories[WLR_DMABUF_MAX_PLANES];
 	uint32_t mem_count;
 	VkImage image;
+	VkImageUsageFlags image_usage;
+	// The imported image was created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+	// so an sRGB image view can alias it (see the srgb output below).
+	bool using_mutable_srgb;
+	// All three output pathways below alias this one imported VkImage. The
+	// per-framebuffer "transitioned" flags cannot answer whether the image
+	// itself was already moved out of VK_IMAGE_LAYOUT_UNDEFINED (a torn-down
+	// framebuffer resets them while the image keeps its layout), so track that
+	// on the image: false until the first acquire transitions it to GENERAL.
+	bool image_transitioned;
 
 	// Framebuffer and image view for rendering directly onto the buffer image,
 	// without any color transform.
@@ -488,7 +499,8 @@ bool vulkan_read_pixels(struct wlr_vk_renderer *vk_renderer,
 	VkFormat src_format, VkImage src_image,
 	uint32_t drm_format, uint32_t stride,
 	uint32_t width, uint32_t height, uint32_t src_x, uint32_t src_y,
-	uint32_t dst_x, uint32_t dst_y, void *data);
+	uint32_t dst_x, uint32_t dst_y,
+	VkImageLayout src_layout, VkImageLayout restore_layout, void *data);
 
 // State (e.g. image texture) associated with a surface.
 struct wlr_vk_texture {
@@ -519,7 +531,7 @@ struct wlr_vk_texture *vulkan_get_texture(struct wlr_texture *wlr_texture);
 VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 	const struct wlr_dmabuf_attributes *attribs,
 	VkDeviceMemory mems[static WLR_DMABUF_MAX_PLANES], uint32_t *n_mems,
-	bool for_render, bool *using_mutable_srgb);
+	bool for_render, bool *using_mutable_srgb, VkImageUsageFlags *image_usage);
 struct wlr_texture *vulkan_texture_from_buffer(
 	struct wlr_renderer *wlr_renderer, struct wlr_buffer *buffer);
 void vulkan_texture_destroy(struct wlr_vk_texture *texture);
