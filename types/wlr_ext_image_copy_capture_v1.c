@@ -83,18 +83,31 @@ static void frame_handle_resource_destroy(struct wl_resource *resource) {
 	frame_destroy(wl_resource_get_user_data(resource));
 }
 
+static bool session_needs_full_damage(struct wlr_ext_image_copy_capture_session_v1 *session) {
+	return !session->manager->paused &&
+		session->resume_generation != session->manager->resume_generation;
+}
+
 void wlr_ext_image_copy_capture_frame_v1_ready(struct wlr_ext_image_copy_capture_frame_v1 *frame,
 		enum wl_output_transform transform,
 		const struct timespec *presentation_time) {
 	assert(frame->capturing);
 
-	int rects_len = 0;
-	const pixman_box32_t *rects =
-		pixman_region32_rectangles(&frame->session->damage, &rects_len);
-	for (int i = 0; i < rects_len; i++) {
-		const pixman_box32_t *rect = &rects[i];
-		ext_image_copy_capture_frame_v1_send_damage(frame->resource,
-			rect->x1, rect->y1, rect->x2 - rect->x1, rect->y2 - rect->y1);
+	if (frame->session->manager->paused) {
+		ext_image_copy_capture_frame_v1_send_damage(frame->resource, 0, 0, 0, 0);
+	} else if (session_needs_full_damage(frame->session)) {
+		ext_image_copy_capture_frame_v1_send_damage(frame->resource, 0, 0,
+			frame->buffer->width, frame->buffer->height);
+		frame->session->resume_generation = frame->session->manager->resume_generation;
+	} else {
+		int rects_len = 0;
+		const pixman_box32_t *rects =
+			pixman_region32_rectangles(&frame->session->damage, &rects_len);
+		for (int i = 0; i < rects_len; i++) {
+			const pixman_box32_t *rect = &rects[i];
+			ext_image_copy_capture_frame_v1_send_damage(frame->resource,
+				rect->x1, rect->y1, rect->x2 - rect->x1, rect->y2 - rect->y1);
+		}
 	}
 
 	pixman_region32_clear(&frame->session->damage);
@@ -162,6 +175,15 @@ bool wlr_ext_image_copy_capture_frame_v1_copy_buffer(struct wlr_ext_image_copy_c
 		wlr_ext_image_copy_capture_frame_v1_fail(frame,
 			EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
 		return false;
+	}
+
+	if (frame->session->manager->paused) {
+		return true;
+	}
+
+	if (session_needs_full_damage(frame->session)) {
+		pixman_region32_union_rect(&frame->buffer_damage, &frame->buffer_damage,
+			0, 0, dst->width, dst->height);
 	}
 
 	bool ok = false;
@@ -280,7 +302,8 @@ static void frame_handle_capture(struct wl_client *client,
 
 	frame->capturing = true;
 
-	bool schedule_frame = !pixman_region32_empty(&frame->session->damage);
+	bool schedule_frame = session_needs_full_damage(frame->session) ||
+		!pixman_region32_empty(&frame->session->damage);
 	struct wlr_ext_image_capture_source_v1 *source = frame->session->source;
 	if (source->impl->request_frame) {
 		source->impl->request_frame(source, schedule_frame);
@@ -428,7 +451,7 @@ static void session_handle_source_frame(struct wl_listener *listener, void *data
 
 	struct wlr_ext_image_copy_capture_frame_v1 *frame = session->frame;
 	if (frame != NULL && frame->capturing &&
-			!pixman_region32_empty(&session->damage)) {
+			(session_needs_full_damage(session) || !pixman_region32_empty(&session->damage))) {
 		pixman_region32_union(&frame->buffer_damage,
 			&frame->buffer_damage, &session->damage);
 
@@ -485,6 +508,9 @@ static void session_create(struct wl_resource *parent_resource, uint32_t new_id,
 
 	wl_resource_set_user_data(session_resource, session);
 	session_send_constraints(session);
+
+	session->manager = manager;
+	session->resume_generation = manager->resume_generation;
 
 	wl_signal_init(&session->events.destroy);
 	wl_signal_emit_mutable(&manager->events.new_session, session);
@@ -685,6 +711,14 @@ static void ext_image_copy_capture_manager_v1_destroy(
 void wlr_ext_image_copy_capture_manager_v1_destroy(
 		struct wlr_ext_image_copy_capture_manager_v1 *manager, bool destroy_global_safe) {
 	ext_image_copy_capture_manager_v1_destroy(manager, destroy_global_safe);
+}
+
+void wlr_ext_image_copy_capture_manager_v1_set_paused(
+		struct wlr_ext_image_copy_capture_manager_v1 *manager, bool paused) {
+	if (manager->paused && !paused) {
+		manager->resume_generation++;
+	}
+	manager->paused = paused;
 }
 
 static void manager_handle_display_destroy(struct wl_listener *listener, void *data) {
