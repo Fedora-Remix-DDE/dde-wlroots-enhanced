@@ -251,6 +251,8 @@ const struct wlr_vk_format *vulkan_get_format_from_drm(uint32_t drm_format) {
 
 const VkImageUsageFlags vulkan_render_usage =
 	VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+static const VkImageUsageFlags vulkan_render_usage_sampled =
+	VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 const VkImageUsageFlags vulkan_shm_tex_usage =
 	VK_IMAGE_USAGE_SAMPLED_BIT |
 	VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -430,6 +432,7 @@ static bool query_modifier_support(struct wlr_vk_device *dev,
 	for (uint32_t i = 0; i < modp.drmFormatModifierCount; ++i) {
 		VkDrmFormatModifierPropertiesEXT m = modp.pDrmFormatModifierProperties[i];
 		char render_status[256], texture_status[256];
+		bool render_sampled = false;
 
 		// check that specific modifier for render usage
 		const char *errmsg = "unknown error";
@@ -463,6 +466,24 @@ static bool query_modifier_support(struct wlr_vk_device *dev,
 							variant, transfer_src_usage, &m, &transfer_src,
 							&transfer_src_errmsg)) {
 					p.transfer_src_max_extent = transfer_src.max_extent;
+				}
+
+				// Sampled usage is an optional capability layered on top of
+				// the render modifier. A failure here must not remove the
+				// modifier: consumers that cannot sample fall back to a copy.
+				// Query with the same mutable-sRGB variant that the render
+				// image will use, otherwise a sampled sRGB view could be
+				// rejected at image creation time.
+				struct wlr_vk_format_modifier_props sampled = {0};
+				const VkFormat sampled_variant = p.has_mutable_srgb
+					? props->format.vk_srgb : VK_FORMAT_UNDEFINED;
+				const char *sampled_errmsg = NULL;
+				if (query_modifier_usage_support(dev, props->format.vk,
+						sampled_variant, vulkan_render_usage_sampled,
+						&m, &sampled, &sampled_errmsg)) {
+					p.sampled_supported = true;
+					p.sampled_max_extent = sampled.max_extent;
+					render_sampled = true;
 				}
 
 				props->dmabuf.render_mods[props->dmabuf.render_mod_count++] = p;
@@ -515,9 +536,10 @@ static bool query_modifier_support(struct wlr_vk_device *dev,
 
 		char *modifier_name = drmGetFormatModifierName(m.drmFormatModifier);
 		wlr_log(WLR_DEBUG, "    DMA-BUF modifier %s "
-			"(0x%016"PRIX64", %"PRIu32" planes): %s  %s",
+			"(0x%016"PRIX64", %"PRIu32" planes): %s  %s  sampled=%s",
 			modifier_name ? modifier_name : "<unknown>", m.drmFormatModifier,
-			m.drmFormatModifierPlaneCount, texture_status, render_status);
+			m.drmFormatModifierPlaneCount, texture_status, render_status,
+			render_sampled ? "yes" : "no");
 		free(modifier_name);
 	}
 
