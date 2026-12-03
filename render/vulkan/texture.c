@@ -601,6 +601,12 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 
 	VkImageUsageFlags usage = for_render ?
 		vulkan_render_usage : vulkan_dma_tex_usage;
+	if (for_render && renderer->render_buffer_sampled &&
+			mod->sampled_supported &&
+			(uint32_t)attribs->width <= mod->sampled_max_extent.width &&
+			(uint32_t)attribs->height <= mod->sampled_max_extent.height) {
+		usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
 	if (for_render &&
 			(uint32_t)attribs->width <= mod->transfer_src_max_extent.width &&
 			(uint32_t)attribs->height <= mod->transfer_src_max_extent.height) {
@@ -675,6 +681,16 @@ VkImage vulkan_import_dmabuf(struct wlr_vk_renderer *renderer,
 
 	VkImage image;
 	res = vkCreateImage(dev, &img_info, NULL, &image);
+	if (res != VK_SUCCESS && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+		// The modifier advertised sampled support, but this particular
+		// allocation was rejected. Keep the render path working and let the
+		// consumer fall back to its copy path.
+		wlr_log(WLR_DEBUG, "vkCreateImage with sampled usage failed, "
+			"retrying without VK_IMAGE_USAGE_SAMPLED_BIT");
+		usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+		img_info.usage = usage;
+		res = vkCreateImage(dev, &img_info, NULL, &image);
+	}
 	if (res != VK_SUCCESS) {
 		wlr_vk_error("vkCreateImage", res);
 		return VK_NULL_HANDLE;
