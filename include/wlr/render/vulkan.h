@@ -44,6 +44,16 @@ bool wlr_vk_texture_has_alpha(struct wlr_texture *texture);
  * instead of creating a parallel VkImage import of the scanout dmabuf. */
 bool waylib_vk_renderer_get_render_buffer_attribs(struct wlr_renderer *renderer,
 	struct wlr_buffer *buffer, struct wlr_vk_image_attribs *attribs);
+
+// Opt in to creating render buffers with VK_IMAGE_USAGE_SAMPLED_BIT when the
+// DMA-BUF format/modifier supports sampled usage. The actual usage is reported
+// through waylib_vk_renderer_get_render_buffer_attribs(); callers must still
+// fall back when the returned usage does not contain the sampled bit.
+#define WAYLIB_VK_RENDER_BUFFER_SAMPLED 1
+bool waylib_vk_renderer_set_render_buffer_sampled(struct wlr_renderer *renderer,
+	bool enabled);
+bool waylib_vk_renderer_get_render_buffer_sampled(struct wlr_renderer *renderer);
+
 bool waylib_vk_renderer_record_render_buffer_acquire(struct wlr_renderer *renderer,
 	struct wlr_buffer *buffer, VkCommandBuffer cb);
 bool waylib_vk_renderer_record_render_buffer_release(struct wlr_renderer *renderer,

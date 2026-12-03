@@ -101,6 +101,11 @@ struct wlr_vk_format_modifier_props {
 	VkDrmFormatModifierPropertiesEXT props;
 	VkExtent2D max_extent;
 	VkExtent2D transfer_src_max_extent;
+	// Optional sampled-image support for render buffers. The base render
+	// modifier list deliberately stays on vulkan_render_usage; this is an
+	// additional capability used by the Qt Quick backdrop path.
+	VkExtent2D sampled_max_extent;
+	bool sampled_supported;
 	bool has_mutable_srgb;
 };
 
@@ -439,6 +444,11 @@ struct wlr_vk_renderer {
 	// sampling may have read the aliased memory through another logical
 	// image whose barriers are out of this image's access scope.
 	struct wl_array frame_sampled_buffers;
+
+	// Allow render buffers to be created with VK_IMAGE_USAGE_SAMPLED_BIT when
+	// the DMA-BUF modifier supports sampled usage. Disabled by default; the
+	// Qt Quick backdrop path enables it through the Waylib extension below.
+	bool render_buffer_sampled;
 
 	// Enable the GPU-side asynchronous staging-upload path. Must only be set
 	// once the consumer (Qt/QRhi) is confirmed to submit to the same VkQueue,
