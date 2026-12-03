@@ -1182,6 +1182,31 @@ static struct wlr_vk_render_buffer *get_or_create_render_buffer(
 	return create_render_buffer(renderer, wlr_buffer);
 }
 
+bool waylib_vk_renderer_set_render_buffer_sampled(struct wlr_renderer *wlr_renderer,
+		bool enabled) {
+	if (wlr_renderer == NULL || !wlr_renderer_is_vk(wlr_renderer)) {
+		return false;
+	}
+
+	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+	if (renderer->render_buffer_sampled == enabled) {
+		return true;
+	}
+
+	renderer->render_buffer_sampled = enabled;
+	wlr_log(WLR_INFO, "Vulkan render buffer sampled usage %s",
+		enabled ? "enabled" : "disabled");
+	return true;
+}
+
+bool waylib_vk_renderer_get_render_buffer_sampled(struct wlr_renderer *wlr_renderer) {
+	if (wlr_renderer == NULL || !wlr_renderer_is_vk(wlr_renderer)) {
+		return false;
+	}
+
+	return vulkan_get_renderer(wlr_renderer)->render_buffer_sampled;
+}
+
 bool waylib_vk_renderer_get_render_buffer_attribs(struct wlr_renderer *wlr_renderer,
 		struct wlr_buffer *wlr_buffer, struct wlr_vk_image_attribs *attribs) {
 	if (wlr_renderer == NULL || wlr_buffer == NULL || attribs == NULL) {
