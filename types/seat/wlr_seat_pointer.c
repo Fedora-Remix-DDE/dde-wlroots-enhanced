@@ -417,11 +417,6 @@ void wlr_seat_pointer_start_grab(struct wlr_seat *wlr_seat,
 	grab->seat = wlr_seat;
 	wlr_seat->pointer_state.grab = grab;
 
-    // Preserve drag grab priority
-    if (wlr_seat->drag && grab != &wlr_seat->drag->pointer_grab) {
-        return;
-    }
-
 	wl_signal_emit_mutable(&wlr_seat->events.pointer_grab_begin, grab);
 }
 
