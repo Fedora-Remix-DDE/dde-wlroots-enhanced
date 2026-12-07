@@ -452,9 +452,13 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 	}
 
 	// also add acquire/release barriers for the current render buffer
+	// The imported image is created with VK_IMAGE_LAYOUT_UNDEFINED and the
+	// render pass is about to overwrite it, so the first acquire starts from
+	// UNDEFINED. PREINITIALIZED is not the image's current layout and is only
+	// valid for linear tiling.
 	VkImageLayout src_layout = VK_IMAGE_LAYOUT_GENERAL;
 	if (!pass->render_buffer_out->transitioned) {
-		src_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+		src_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		pass->render_buffer_out->transitioned = true;
 	}
 
