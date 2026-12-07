@@ -205,6 +205,10 @@ struct wlr_vk_render_format_setup {
 	bool use_blending_buffer;
 	bool use_srgb;
 	VkRenderPass render_pass;
+	// Same as render_pass, but clears the first (blend) attachment on load.
+	// Used on the first frame of a two-pass render buffer so the 16F blend
+	// image cannot feed uninitialized NaNs/infs back through the blend.
+	VkRenderPass render_pass_clear;
 
 	VkPipeline output_pipe_identity;
 	VkPipeline output_pipe_srgb;
