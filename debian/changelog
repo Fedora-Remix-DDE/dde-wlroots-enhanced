@@ -1,3 +1,10 @@
+dde-wlroots (0.20.2.2) unstable; urgency=medium
+
+  *  xwayland/xwm: fix association/map race
+  *  types/ext-image-copy-capture-v1: add support for pausing and resuming sessions
+
+ -- rewine <luhongxu@deepin.org>  Wed, 09 Dec 2026 13:05:32 +0800
+
 dde-wlroots (0.20.2.1) unstable; urgency=medium
 
   * feat: expose feature vars and skip install as subproject
