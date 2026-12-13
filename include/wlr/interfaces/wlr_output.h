@@ -100,6 +100,15 @@ struct wlr_output_impl {
 	 */
 	const struct wlr_drm_format_set *(*get_primary_formats)(
 		struct wlr_output *output, uint32_t buffer_caps);
+	/**
+	 * Returns true if the cursor plane can wait on the output's wait timeline
+	 * via its IN_FENCE_FD property. Optional.
+	 *
+	 * When false, the cursor plane can't be synchronized with a compositor
+	 * frame and cursor content updates must be committed after a synchronous
+	 * GPU wait.
+	 */
+	bool (*cursor_in_fence_supported)(struct wlr_output *output);
 };
 
 /**

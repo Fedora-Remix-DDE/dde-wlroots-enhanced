@@ -555,6 +555,11 @@ static void atomic_connector_add(struct atomic *atom,
 					atomic_add(atom, crtc->cursor->id,
 						crtc->cursor->props.hotspot_y, conn->cursor_hotspot_y);
 				}
+				if (state->primary_in_fence_fd >= 0 &&
+						crtc->cursor->props.in_fence_fd != 0) {
+					set_plane_in_fence_fd(atom, crtc->cursor,
+						state->primary_in_fence_fd);
+				}
 			} else {
 				plane_disable(atom, crtc->cursor);
 			}

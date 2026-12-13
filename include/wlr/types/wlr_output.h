@@ -454,6 +454,13 @@ const struct wlr_drm_format_set *wlr_output_get_primary_formats(
  */
 bool wlr_output_is_direct_scanout_allowed(struct wlr_output *output);
 
+/**
+ * Returns true if the output's cursor plane can use the output state wait
+ * timeline as its IN_FENCE_FD. When false, compositors must synchronously
+ * wait for cursor buffer rendering before committing cursor content.
+ */
+bool wlr_output_cursor_in_fence_supported(struct wlr_output *output);
+
 
 struct wlr_output_cursor *wlr_output_cursor_create(struct wlr_output *output);
 bool wlr_output_cursor_set_buffer(struct wlr_output_cursor *cursor,
