@@ -1233,6 +1233,20 @@ bool drm_connector_is_cursor_visible(struct wlr_drm_connector *conn) {
 		conn->cursor_y + conn->cursor_height >= 0;
 }
 
+static bool drm_connector_cursor_in_fence_supported(struct wlr_output *output) {
+	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
+	if (!conn->crtc || !conn->crtc->cursor) {
+		return false;
+	}
+	// The multi-GPU cursor path copies the cursor through mgpu_renderer before
+	// the atomic commit. That blit isn't chained to the output's wait timeline,
+	// so keep it on the synchronous cursor path.
+	if (conn->backend->mgpu_renderer.wlr_rend) {
+		return false;
+	}
+	return conn->crtc->cursor->props.in_fence_fd != 0;
+}
+
 static void dealloc_crtc(struct wlr_drm_connector *conn);
 
 /**
@@ -1318,6 +1332,7 @@ static const struct wlr_output_impl output_impl = {
 	.get_cursor_formats = drm_connector_get_cursor_formats,
 	.get_cursor_sizes = drm_connector_get_cursor_sizes,
 	.get_primary_formats = drm_connector_get_primary_formats,
+	.cursor_in_fence_supported = drm_connector_cursor_in_fence_supported,
 };
 
 bool wlr_output_is_drm(struct wlr_output *output) {

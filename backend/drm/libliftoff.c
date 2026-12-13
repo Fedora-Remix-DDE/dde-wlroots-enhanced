@@ -181,7 +181,7 @@ static uint64_t to_fp16(double v) {
 
 static bool set_layer_props(struct wlr_drm_backend *drm,
 		const struct wlr_output_layer_state *state, uint64_t zpos,
-		struct wl_array *fb_damage_clips_arr) {
+		struct wl_array *fb_damage_clips_arr, int in_fence_fd) {
 	struct wlr_drm_layer *layer = get_drm_layer(drm, state->layer);
 
 	uint32_t width = 0, height = 0;
@@ -201,6 +201,14 @@ static bool set_layer_props(struct wlr_drm_backend *drm,
 	}
 	if (ret != 0) {
 		return false;
+	}
+
+	if (state->buffer != NULL && in_fence_fd >= 0) {
+		ret = liftoff_layer_set_property(layer->liftoff, "IN_FENCE_FD",
+			in_fence_fd);
+		if (ret != 0) {
+			return false;
+		}
 	}
 
 	uint64_t crtc_x = (uint64_t)state->dst_box.x;
@@ -357,7 +365,7 @@ static bool add_connector(drmModeAtomicReq *req,
 			for (size_t i = 0; i < state->base->layers_len; i++) {
 				const struct wlr_output_layer_state *layer_state = &state->base->layers[i];
 				ok = ok && set_layer_props(drm, layer_state, i + 1,
-					fb_damage_clips_arr);
+					fb_damage_clips_arr, state->primary_in_fence_fd);
 			}
 		}
 
@@ -376,6 +384,13 @@ static bool add_connector(drmModeAtomicReq *req,
 				ok = ok && set_plane_props(crtc->cursor, crtc->cursor->liftoff_layer,
 					state->cursor_fb, wl_list_length(&crtc->layers) + 1,
 					&cursor_dst, &cursor_src);
+				if (state->primary_in_fence_fd >= 0 &&
+						crtc->cursor->props.in_fence_fd != 0) {
+					int ret = liftoff_layer_set_property(
+						crtc->cursor->liftoff_layer, "IN_FENCE_FD",
+						state->primary_in_fence_fd);
+					ok = ok && ret == 0;
+				}
 			} else {
 				ok = ok && disable_plane(crtc->cursor);
 			}

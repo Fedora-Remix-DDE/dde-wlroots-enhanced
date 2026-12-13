@@ -999,6 +999,13 @@ const struct wlr_drm_format_set *wlr_output_get_primary_formats(
 	return formats;
 }
 
+bool wlr_output_cursor_in_fence_supported(struct wlr_output *output) {
+	if (!output->impl->cursor_in_fence_supported) {
+		return false;
+	}
+	return output->impl->cursor_in_fence_supported(output);
+}
+
 bool wlr_output_is_direct_scanout_allowed(struct wlr_output *output) {
 	if (output->attach_render_locks > 0) {
 		wlr_log(WLR_DEBUG, "Direct scan-out disabled by lock");
