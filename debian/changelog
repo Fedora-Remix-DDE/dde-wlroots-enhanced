@@ -1,3 +1,9 @@
+dde-wlroots (0.20.2.3) unstable; urgency=medium
+
+  * xwayland: clear states absent from _NET_WM_STATE
+
+ -- rewine <luhongxu@deepin.org>  Wed, 16 Dec 2026 10:55:39 +0800
+
 dde-wlroots (0.20.2.2) unstable; urgency=medium
 
   *  xwayland/xwm: fix association/map race
