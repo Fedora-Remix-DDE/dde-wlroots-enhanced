@@ -113,6 +113,16 @@ static bool head_has_custom_mode_resource(
 	return false;
 }
 
+static bool head_has_mode_resource(const struct wlr_output_head_v1 *head,
+		const struct wl_resource *wanted) {
+	struct wl_resource *resource;
+	wl_resource_for_each(resource, &head->mode_resources) {
+		if (resource == wanted) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void config_head_destroy(
 		struct wlr_output_configuration_head_v1 *config_head) {
@@ -191,17 +201,23 @@ static void config_head_handle_set_mode(struct wl_client *client,
 	// Mode can be NULL if the output uses a custom mode (in which case we
 	// expose a virtual mode with user data set to NULL).
 	struct wlr_output_mode *mode = mode_from_resource(mode_resource);
-	struct wlr_output *output = config_head->state.output;
 
-	bool found = mode == NULL;
-	struct wlr_output_mode *m;
-	wl_list_for_each(m, &output->modes, link) {
-		if (mode == m) {
+	// Look for the resource instead of the mode: the backend may have
+	// withdrawn the mode without the client knowing yet.
+	bool found = false;
+	struct wlr_output_head_v1 *head;
+	wl_list_for_each(head, &config_head->config->manager->heads, link) {
+		if (head->state.output == config_head->state.output &&
+				head_has_mode_resource(head, mode_resource)) {
 			found = true;
 			break;
 		}
 	}
 
+	if (!found && mode == NULL) {
+		// Retired: the client has been told that the mode is finished
+		return;
+	}
 	if (!found) {
 		wl_resource_post_error(config_head_resource,
 			ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE,
@@ -735,6 +751,17 @@ static void send_mode_state(struct wl_resource *mode_resource,
 	}
 }
 
+static bool output_has_mode(const struct wlr_output *output,
+		const struct wlr_output_mode *wanted) {
+	const struct wlr_output_mode *mode;
+	wl_list_for_each(mode, &output->modes, link) {
+		if (mode == wanted) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void output_mode_handle_resource_destroy(struct wl_resource *resource) {
 	wl_list_remove(wl_resource_get_link(resource));
 }
@@ -769,6 +796,50 @@ static struct wl_resource *head_send_mode(struct wlr_output_head_v1 *head,
 	}
 
 	return mode_resource;
+}
+
+// Sends a mode to the clients which don't have it yet.
+static bool head_send_missing_mode(struct wlr_output_head_v1 *head,
+		struct wlr_output_mode *mode) {
+	bool sent = false;
+	struct wl_resource *resource;
+	wl_resource_for_each(resource, &head->resources) {
+		struct wl_client *client = wl_resource_get_client(resource);
+		bool found = false;
+		struct wl_resource *mode_resource;
+		wl_resource_for_each(mode_resource, &head->mode_resources) {
+			if (wl_resource_get_client(mode_resource) == client &&
+					mode_from_resource(mode_resource) == mode) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			head_send_mode(head, resource, mode);
+			sent = true;
+		}
+	}
+	return sent;
+}
+
+// Retires the modes which the output doesn't offer anymore. The current mode
+// is kept for as long as it is in use.
+static bool head_finish_withdrawn_modes(struct wlr_output_head_v1 *head) {
+	bool finished = false;
+	struct wl_resource *resource, *tmp;
+	wl_resource_for_each_safe(resource, tmp, &head->mode_resources) {
+		struct wlr_output_mode *mode = mode_from_resource(resource);
+		if (mode == NULL || mode == head->state.mode ||
+				output_has_mode(head->state.output, mode)) {
+			continue;
+		}
+		zwlr_output_mode_v1_send_finished(resource);
+		wl_list_remove(wl_resource_get_link(resource));
+		wl_list_init(wl_resource_get_link(resource));
+		wl_resource_set_user_data(resource, NULL); // make inert
+		finished = true;
+	}
+	return finished;
 }
 
 // Sends new head state to a client.
@@ -895,6 +966,11 @@ static void manager_send_head(struct wlr_output_manager_v1 *manager,
 		head_send_mode(head, head_resource, mode);
 	}
 
+	if (head->state.mode != NULL && !output_has_mode(output, head->state.mode)) {
+		// The output still uses a mode it doesn't offer anymore
+		head_send_mode(head, head_resource, head->state.mode);
+	}
+
 	if (head->state.mode == NULL && head->state.enabled) {
 		// Output doesn't have a fixed mode set. Send a virtual one.
 		head_send_mode(head, head_resource, NULL);
@@ -937,24 +1013,14 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
 
 	// If  a mode was added to wlr_output.modes we need to add the new mode
 	// to the wlr_output_head
+	bool modes_changed = false;
 	struct wlr_output_mode *mode;
 	wl_list_for_each(mode, &head->state.output->modes, link) {
-		struct wl_resource *resource;
-		wl_resource_for_each(resource, &head->resources) {
-			struct wl_client *client = wl_resource_get_client(resource);
-			bool found = false;
-			struct wl_resource *mode_resource;
-			wl_resource_for_each(mode_resource, &head->mode_resources) {
-				if (wl_resource_get_client(mode_resource) == client &&
-						mode_from_resource(mode_resource) == mode) {
-					found = true;
-					break;
-				}
-			}
-			if (!found) {
-				head_send_mode(head, resource, mode);
-			}
-		}
+		modes_changed |= head_send_missing_mode(head, mode);
+	}
+	if (next->mode != NULL) {
+		// The current mode may not be on the list anymore
+		modes_changed |= head_send_missing_mode(head, next->mode);
 	}
 
 	if (next->mode == NULL && next->enabled) {
@@ -978,7 +1044,9 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
 		}
 	}
 
-	return state != 0;
+	modes_changed |= head_finish_withdrawn_modes(head);
+
+	return state != 0 || modes_changed;
 }
 
 void wlr_output_manager_v1_set_configuration(
