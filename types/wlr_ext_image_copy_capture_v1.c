@@ -414,6 +414,9 @@ static void session_destroy(struct wlr_ext_image_copy_capture_session_v1 *sessio
 			EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
 	}
 
+	if (session->paint_cursors) {
+		session->source->num_cursor_sessions--;
+	}
 	if (session->source->impl->stop) {
 		session->source->impl->stop(session->source);
 	}
@@ -488,8 +491,13 @@ static void session_create(struct wl_resource *parent_resource, uint32_t new_id,
 		return;
 	}
 
+	session->paint_cursors =
+		options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
+	if (session->paint_cursors) {
+		source->num_cursor_sessions++;
+	}
 	if (source->impl->start) {
-		source->impl->start(source, options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+		source->impl->start(source, session->paint_cursors);
 	}
 
 	session->resource = session_resource;

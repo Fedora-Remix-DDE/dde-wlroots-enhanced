@@ -9,6 +9,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/addon.h>
 #include "ext-image-capture-source-v1-protocol.h"
+#include "types/wlr_output.h"
 #include "util/global.h"
 
 #define OUTPUT_IMAGE_SOURCE_MANAGER_V1_VERSION 1
@@ -42,6 +43,7 @@ struct wlr_ext_output_image_capture_source_v1 {
 struct wlr_ext_output_image_capture_source_v1_frame_event {
 	struct wlr_ext_image_capture_source_v1_frame_event base;
 	struct wlr_buffer *buffer;
+	struct wlr_buffer *cursorless_buffer;
 	struct timespec when;
 };
 
@@ -49,26 +51,28 @@ static void output_source_start(struct wlr_ext_image_capture_source_v1 *base,
 		bool with_cursors) {
 	struct wlr_ext_output_image_capture_source_v1 *source = wl_container_of(base, source, base);
 	source->num_started++;
-	if (source->num_started > 1) {
-		return;
+	if (source->num_started == 1) {
+		wlr_output_lock_attach_render(source->output, true);
 	}
-	wlr_output_lock_attach_render(source->output, true);
-	if (with_cursors) {
+	// All sessions of an output share this source. The lock is held while at
+	// least one of them asks for cursors. The others are not affected if the
+	// compositor provides a cursorless buffer, see output_source_copy_frame().
+	if (with_cursors && !source->software_cursors_locked) {
 		wlr_output_lock_software_cursors(source->output, true);
+		source->software_cursors_locked = true;
 	}
-	source->software_cursors_locked = with_cursors;
 }
 
 static void output_source_stop(struct wlr_ext_image_capture_source_v1 *base) {
 	struct wlr_ext_output_image_capture_source_v1 *source = wl_container_of(base, source, base);
 	assert(source->num_started > 0);
 	source->num_started--;
-	if (source->num_started > 0) {
-		return;
-	}
-	wlr_output_lock_attach_render(source->output, false);
-	if (source->software_cursors_locked) {
+	if (source->software_cursors_locked && base->num_cursor_sessions == 0) {
 		wlr_output_lock_software_cursors(source->output, false);
+		source->software_cursors_locked = false;
+	}
+	if (source->num_started == 0) {
+		wlr_output_lock_attach_render(source->output, false);
 	}
 }
 
@@ -87,8 +91,10 @@ static void output_source_copy_frame(struct wlr_ext_image_capture_source_v1 *bas
 	struct wlr_ext_output_image_capture_source_v1_frame_event *event =
 		wl_container_of(base_event, event, base);
 
+	struct wlr_buffer *buffer = frame->session->paint_cursors ?
+		event->buffer : event->cursorless_buffer;
 	if (wlr_ext_image_copy_capture_frame_v1_copy_buffer(frame,
-			event->buffer, source->output->renderer)) {
+			buffer, source->output->renderer)) {
 		wlr_ext_image_copy_capture_frame_v1_ready(frame,
 			source->output->transform, &event->when);
 	}
@@ -152,6 +158,8 @@ static void source_handle_output_commit(struct wl_listener *listener,
 				.damage = damage,
 			},
 			.buffer = buffer,
+			.cursorless_buffer = output_get_capture_buffer(source->output,
+				event->state, false),
 			.when = event->when, // TODO: predict next presentation time instead
 		};
 		wl_signal_emit_mutable(&source->base.events.frame, &frame_event);

@@ -14,6 +14,7 @@
 #include "wlr-screencopy-unstable-v1-protocol.h"
 #include "render/pixel_format.h"
 #include "render/wlr_renderer.h"
+#include "types/wlr_output.h"
 #include "util/global.h"
 
 #define SCREENCOPY_MANAGER_VERSION 3
@@ -327,7 +328,8 @@ static void frame_handle_output_commit(struct wl_listener *listener,
 	wl_list_remove(&frame->output_commit.link);
 	wl_list_init(&frame->output_commit.link);
 
-	struct wlr_buffer *src_buffer = event->state->buffer;
+	struct wlr_buffer *src_buffer = output_get_capture_buffer(output,
+		event->state, frame->overlay_cursor);
 	if (frame->box.x < 0 || frame->box.y < 0 ||
 			frame->box.x + frame->box.width > src_buffer->width ||
 			frame->box.y + frame->box.height > src_buffer->height) {
