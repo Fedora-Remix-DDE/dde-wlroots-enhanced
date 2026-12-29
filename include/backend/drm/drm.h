@@ -134,6 +134,7 @@ struct wlr_drm_backend {
 struct wlr_drm_mode {
 	struct wlr_output_mode wlr_mode;
 	drmModeModeInfo drm_mode;
+	bool added; // by the compositor, with wlr_drm_connector_add_mode()
 };
 
 struct wlr_drm_device_state {
@@ -205,6 +206,9 @@ struct wlr_drm_connector {
 	uint32_t possible_crtcs;
 
 	struct wlr_drm_connector_props props;
+
+	// Modes the kernel has stopped offering since the output was connected
+	struct wl_list withdrawn_modes; // wlr_drm_mode.wlr_mode.link
 
 	bool cursor_enabled;
 	int cursor_x, cursor_y;

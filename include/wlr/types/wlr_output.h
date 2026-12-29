@@ -190,9 +190,13 @@ struct wlr_output {
 	int32_t phys_width, phys_height; // mm
 	const struct wlr_color_primaries *default_primaries; // may be NULL
 
-	// Note: some backends may have zero modes
+	// Note: some backends may have zero modes. The list may change while the
+	// output exists; a mode taken off it stays valid until the output is
+	// destroyed. The backend sends request_state after a change, with the
+	// preferred mode if that is another one now or if the current mode was
+	// taken off, and with the mode in use otherwise.
 	struct wl_list modes; // wlr_output_mode.link
-	struct wlr_output_mode *current_mode;
+	struct wlr_output_mode *current_mode; // may be missing from modes
 	int32_t width, height;
 	int32_t refresh; // mHz, may be zero
 
