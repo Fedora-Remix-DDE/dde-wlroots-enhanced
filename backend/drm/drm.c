@@ -1094,6 +1094,7 @@ struct wlr_output_mode *wlr_drm_connector_add_mode(struct wlr_output *output,
 	wl_list_for_each(wlr_mode, &conn->output.modes, link) {
 		struct wlr_drm_mode *mode = wl_container_of(wlr_mode, mode, wlr_mode);
 		if (memcmp(&mode->drm_mode, modeinfo, sizeof(*modeinfo)) == 0) {
+			mode->added = true;
 			return wlr_mode;
 		}
 	}
@@ -1103,6 +1104,7 @@ struct wlr_output_mode *wlr_drm_connector_add_mode(struct wlr_output *output,
 		return NULL;
 	}
 
+	mode->added = true;
 	wl_list_insert(&conn->output.modes, &mode->wlr_mode.link);
 
 	wlr_drm_conn_log(conn, WLR_INFO, "Registered custom mode "
@@ -1267,6 +1269,10 @@ static void drm_connector_destroy_output(struct wlr_output *output) {
 
 	struct wlr_drm_mode *mode, *mode_tmp;
 	wl_list_for_each_safe(mode, mode_tmp, &conn->output.modes, wlr_mode.link) {
+		wl_list_remove(&mode->wlr_mode.link);
+		free(mode);
+	}
+	wl_list_for_each_safe(mode, mode_tmp, &conn->withdrawn_modes, wlr_mode.link) {
 		wl_list_remove(&mode->wlr_mode.link);
 		free(mode);
 	}
@@ -1575,6 +1581,7 @@ static struct wlr_drm_connector *create_drm_connector(struct wlr_drm_backend *dr
 
 	wlr_conn->backend = drm;
 	wlr_conn->status = DRM_MODE_DISCONNECTED;
+	wl_list_init(&wlr_conn->withdrawn_modes);
 	wlr_conn->id = drm_conn->connector_id;
 
 	if (!get_drm_connector_props(drm->fd, wlr_conn->id, &wlr_conn->props)) {
@@ -1785,6 +1792,169 @@ static bool connect_drm_connector(struct wlr_drm_connector *wlr_conn,
 	return true;
 }
 
+// Takes the mode with the given timings out of a list. The type is not part of
+// the comparison: a mode which merely gains or loses the preferred flag is
+// still the same mode.
+static struct wlr_drm_mode *drm_mode_take(struct wl_list *modes,
+		const drmModeModeInfo *modeinfo) {
+	drmModeModeInfo wanted = *modeinfo;
+	wanted.type = 0;
+
+	struct wlr_drm_mode *mode;
+	wl_list_for_each(mode, modes, wlr_mode.link) {
+		drmModeModeInfo candidate = mode->drm_mode;
+		candidate.type = 0;
+		if (memcmp(&candidate, &wanted, sizeof(wanted)) == 0) {
+			wl_list_remove(&mode->wlr_mode.link);
+			return mode;
+		}
+	}
+	return NULL;
+}
+
+static bool output_has_mode(struct wlr_output *output,
+		const struct wlr_output_mode *wanted) {
+	struct wlr_output_mode *mode;
+	wl_list_for_each(mode, &output->modes, link) {
+		if (mode == wanted) {
+			return true;
+		}
+	}
+	return false;
+}
+
+enum drm_modes_change {
+	DRM_MODES_UNCHANGED,
+	DRM_MODES_CHANGED,
+	// The preferred mode is another one, or the current mode is gone
+	DRM_MODES_CHANGED_DEFAULT,
+};
+
+/**
+ * Bring the mode list of a connected output in line with the kernel's.
+ *
+ * Modes which are still offered keep their struct wlr_output_mode. The ones
+ * which are not are taken off the list but stay allocated until the output is
+ * destroyed, since the current mode, a pending struct wlr_output_state or a
+ * client may still refer to them.
+ */
+static enum drm_modes_change refresh_drm_connector_modes(struct wlr_drm_connector *wlr_conn,
+		const drmModeConnector *drm_conn) {
+	struct wlr_output *output = &wlr_conn->output;
+
+	bool usable = false;
+	for (int i = 0; i < drm_conn->count_modes; ++i) {
+		usable |= !(drm_conn->modes[i].flags & DRM_MODE_FLAG_INTERLACE);
+	}
+	if (!usable) {
+		// Nothing to replace the known modes with
+		return DRM_MODES_UNCHANGED;
+	}
+
+	struct wlr_output_mode *old_preferred = wlr_output_preferred_mode(output);
+	bool had_current_mode = output->current_mode != NULL &&
+		output_has_mode(output, output->current_mode);
+
+	struct wl_list old_modes;
+	wl_list_init(&old_modes);
+	wl_list_insert_list(&old_modes, &output->modes);
+	wl_list_init(&output->modes);
+
+	bool changed = false;
+	for (int i = 0; i < drm_conn->count_modes; ++i) {
+		const drmModeModeInfo *modeinfo = &drm_conn->modes[i];
+		if (modeinfo->flags & DRM_MODE_FLAG_INTERLACE) {
+			continue;
+		}
+
+		struct wlr_drm_mode *mode = drm_mode_take(&old_modes, modeinfo);
+		if (mode == NULL) {
+			changed = true;
+			mode = drm_mode_take(&wlr_conn->withdrawn_modes, modeinfo);
+		}
+		if (mode == NULL) {
+			mode = drm_mode_create(modeinfo);
+		}
+		if (mode == NULL) {
+			wlr_log_errno(WLR_ERROR, "Allocation failed");
+			continue;
+		}
+
+		if (!mode->added) {
+			mode->drm_mode.type = modeinfo->type;
+		}
+		mode->wlr_mode.preferred = modeinfo->type & DRM_MODE_TYPE_PREFERRED;
+		wl_list_insert(output->modes.prev, &mode->wlr_mode.link);
+	}
+
+	struct wlr_drm_mode *mode, *mode_tmp;
+	wl_list_for_each_reverse_safe(mode, mode_tmp, &old_modes, wlr_mode.link) {
+		wl_list_remove(&mode->wlr_mode.link);
+		if (mode->added) {
+			mode->wlr_mode.preferred = false;
+			wl_list_insert(&output->modes, &mode->wlr_mode.link);
+		} else {
+			changed = true;
+			wl_list_insert(&wlr_conn->withdrawn_modes, &mode->wlr_mode.link);
+		}
+	}
+
+	if (changed) {
+		wlr_drm_conn_log(wlr_conn, WLR_INFO, "Modes changed:");
+		struct wlr_output_mode *wlr_mode;
+		wl_list_for_each(wlr_mode, &output->modes, link) {
+			wlr_log(WLR_INFO, "  %"PRId32"x%"PRId32" @ %.3f Hz %s",
+				wlr_mode->width, wlr_mode->height,
+				(float)wlr_mode->refresh / 1000,
+				wlr_mode->preferred ? "(preferred)" : "");
+		}
+
+		output->phys_width = drm_conn->mmWidth;
+		output->phys_height = drm_conn->mmHeight;
+	}
+
+	if (wlr_output_preferred_mode(output) != old_preferred ||
+			(had_current_mode && !output_has_mode(output, output->current_mode))) {
+		return DRM_MODES_CHANGED_DEFAULT;
+	}
+	return changed ? DRM_MODES_CHANGED : DRM_MODES_UNCHANGED;
+}
+
+// Tells the compositor about a new mode list. Unless a mode has to be picked
+// again the request carries the mode in use, so that committing it is a no-op.
+static void request_mode(struct wlr_drm_connector *conn,
+		enum drm_modes_change change) {
+	struct wlr_output *output = &conn->output;
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+
+	struct wlr_output_mode *mode = output->current_mode;
+	if (change == DRM_MODES_CHANGED && mode == NULL && output->enabled) {
+		wlr_output_state_set_custom_mode(&state,
+			output->width, output->height, output->refresh);
+	} else {
+		if (change == DRM_MODES_CHANGED_DEFAULT || mode == NULL) {
+			mode = wlr_output_preferred_mode(output);
+		}
+		if (mode == NULL) {
+			wlr_output_state_finish(&state);
+			return;
+		}
+		wlr_drm_conn_log(conn, WLR_INFO, "Requesting mode "
+			"%"PRId32"x%"PRId32" @ %.3f Hz",
+			mode->width, mode->height, (float)mode->refresh / 1000);
+		wlr_output_state_set_mode(&state, mode);
+	}
+
+	// wlr_output_send_request_state() would drop a request for the mode in use
+	struct wlr_output_event_request_state event = {
+		.output = output,
+		.state = &state,
+	};
+	wl_signal_emit_mutable(&output->events.request_state, &event);
+	wlr_output_state_finish(&state);
+}
+
 static void disconnect_drm_connector(struct wlr_drm_connector *conn);
 
 void scan_drm_connectors(struct wlr_drm_backend *drm,
@@ -1809,6 +1979,9 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
 	memset(seen, false, sizeof(seen));
 	size_t new_outputs_len = 0;
 	struct wlr_drm_connector *new_outputs[res->count_connectors + 1];
+	size_t changed_outputs_len = 0;
+	struct wlr_drm_connector *changed_outputs[res->count_connectors + 1];
+	enum drm_modes_change changes[res->count_connectors + 1];
 
 	for (int i = 0; i < res->count_connectors; ++i) {
 		uint32_t conn_id = res->connectors[i];
@@ -1883,6 +2056,13 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
 				drm_conn->connection != DRM_MODE_CONNECTED) {
 			wlr_log(WLR_INFO, "'%s' disconnected", wlr_conn->name);
 			disconnect_drm_connector(wlr_conn);
+		} else if (wlr_conn->status == DRM_MODE_CONNECTED) {
+			enum drm_modes_change change =
+				refresh_drm_connector_modes(wlr_conn, drm_conn);
+			if (change != DRM_MODES_UNCHANGED) {
+				changes[changed_outputs_len] = change;
+				changed_outputs[changed_outputs_len++] = wlr_conn;
+			}
 		}
 
 		drmModeFreeConnector(drm_conn);
@@ -1902,6 +2082,14 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
 
 		wlr_log(WLR_INFO, "'%s' disappeared", conn->name);
 		destroy_drm_connector(conn);
+	}
+
+	// Compositors may commit from their handlers, so only call them once the
+	// state of all connectors is up-to-date.
+	for (size_t i = 0; i < changed_outputs_len; ++i) {
+		if (changed_outputs[i]->status == DRM_MODE_CONNECTED) {
+			request_mode(changed_outputs[i], changes[i]);
+		}
 	}
 
 	for (size_t i = 0; i < new_outputs_len; ++i) {
