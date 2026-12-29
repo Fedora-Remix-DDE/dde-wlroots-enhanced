@@ -421,6 +421,7 @@ void wlr_output_finish(struct wlr_output *output) {
 
 	wlr_swapchain_destroy(output->cursor_swapchain);
 	wlr_buffer_unlock(output->cursor_front_buffer);
+	wlr_buffer_unlock(output->cursorless_buffer);
 	wlr_color_transform_unref(output->color_transform);
 
 	wlr_swapchain_destroy(output->swapchain);
@@ -788,6 +789,26 @@ void output_send_commit_event(struct wlr_output *output, const struct wlr_output
 		.state = state,
 	};
 	wl_signal_emit_mutable(&output->events.commit, &event);
+}
+
+void wlr_output_set_cursorless_buffer(struct wlr_output *output,
+		struct wlr_buffer *buffer) {
+	if (buffer != NULL) {
+		wlr_buffer_lock(buffer);
+	}
+	wlr_buffer_unlock(output->cursorless_buffer);
+	output->cursorless_buffer = buffer;
+}
+
+struct wlr_buffer *output_get_capture_buffer(struct wlr_output *output,
+		const struct wlr_output_state *state, bool with_cursors) {
+	struct wlr_buffer *buffer = output->cursorless_buffer;
+	if (with_cursors || buffer == NULL ||
+			buffer->width != state->buffer->width ||
+			buffer->height != state->buffer->height) {
+		return state->buffer;
+	}
+	return buffer;
 }
 
 bool wlr_output_commit_state(struct wlr_output *output,

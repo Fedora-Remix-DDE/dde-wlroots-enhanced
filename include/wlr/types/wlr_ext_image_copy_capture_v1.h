@@ -49,6 +49,7 @@ struct wlr_ext_image_copy_capture_session_v1 {
 
 		pixman_region32_t damage;
 		uint64_t resume_generation;
+		bool paint_cursors;
 	} WLR_PRIVATE;
 };
 

@@ -25,6 +25,12 @@ bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
 bool output_cursor_refresh_color_transform(struct wlr_output_cursor *cursor,
 	const struct wlr_output_image_description *img_desc);
 
+/**
+ * Get the buffer a screen capture has to read for a commit which has a buffer.
+ */
+struct wlr_buffer *output_get_capture_buffer(struct wlr_output *output,
+	const struct wlr_output_state *state, bool with_cursors);
+
 void output_defer_present(struct wlr_output *output, struct wlr_output_event_present event);
 
 bool output_prepare_commit(struct wlr_output *output, const struct wlr_output_state *state);

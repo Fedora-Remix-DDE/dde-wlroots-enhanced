@@ -271,6 +271,7 @@ struct wlr_output {
 		struct wlr_output_image_description image_description_value;
 		struct wlr_color_transform *color_transform;
 		struct wlr_color_primaries default_primaries_value;
+		struct wlr_buffer *cursorless_buffer; // may be NULL
 	} WLR_PRIVATE;
 };
 
@@ -429,6 +430,20 @@ void wlr_output_lock_attach_render(struct wlr_output *output, bool lock);
  * a lock.
  */
 void wlr_output_lock_software_cursors(struct wlr_output *output, bool lock);
+/**
+ * Provide the image of the next commit without the cursor.
+ *
+ * A compositor which paints the cursor into the primary buffer, because no
+ * plane can show it, can still have the same image without the cursor at hand.
+ * Screen captures whose client did not ask for the cursor read this buffer
+ * instead of the committed one. It is ignored if its size differs from the
+ * committed buffer.
+ *
+ * The buffer is locked until it is replaced. Compositors should set it right
+ * before the commit it belongs to and reset it with NULL afterwards.
+ */
+void wlr_output_set_cursorless_buffer(struct wlr_output *output,
+	struct wlr_buffer *buffer);
 /**
  * Render software cursors. The damage is in buffer-local coordinate space.
  *
